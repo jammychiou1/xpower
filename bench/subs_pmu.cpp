@@ -24,22 +24,36 @@ namespace xpower::rqmul {
 
 #define BENCH_SUBROUTINE(EXPRESSION) \
   do { \
-    uint64_t records[1000]; \
-    \
-    ioctl(cycle_fd, PERF_EVENT_IOC_ENABLE, 0); \
-    for (int t = 0; t < 1000; t++) { \
-      uint64_t start = get_time(); \
-      EXPRESSION; \
-      uint64_t end = get_time(); \
-      records[t] = end - start; \
-    } \
-    ioctl(cycle_fd, PERF_EVENT_IOC_DISABLE, 0); \
-    \
-    std::sort(records, records + 1000); \
     std::cout << "=== " #EXPRESSION " ===\n"; \
-    std::cout << records[500]  << '\n'; \
-    std::cerr << records[0] << ' ' << records[999] << '\n'; \
-    std::cerr << records[250] << ' ' << records[750] << '\n'; \
+    double insn_cnt; \
+    { \
+      uint64_t start = get_insn_cnt(); \
+      for (int t = 0; t < 1000; t++) { \
+        EXPRESSION; \
+      } \
+      uint64_t end = get_insn_cnt(); \
+      insn_cnt = (end - start) / 1000.0; \
+      std::cout << "insn count: " << insn_cnt << '\n'; \
+    } \
+    { \
+      uint64_t records[1000]; \
+      \
+      ioctl(cycle_fd, PERF_EVENT_IOC_ENABLE, 0); \
+      for (int t = 0; t < 1000; t++) { \
+        uint64_t start = get_time(); \
+        EXPRESSION; \
+        uint64_t end = get_time(); \
+        records[t] = end - start; \
+      } \
+      ioctl(cycle_fd, PERF_EVENT_IOC_DISABLE, 0); \
+      \
+      std::sort(records, records + 1000); \
+      std::cout << "cycle:\n"; \
+      std::cout << "  " << records[500]  << '\n'; \
+      std::cout << "  " << records[0] << ' ' << records[999] << '\n'; \
+      std::cout << "  " << records[250] << ' ' << records[750] << '\n'; \
+      std::cout << "ipc: " << insn_cnt / records[500] << '\n'; \
+    } \
   } while (0)
 
 int16_t in1_poly[768];
@@ -60,25 +74,42 @@ int16_t out_poly[768];
 int cycle_fd;
 perf_event_mmap_page *cycle_info;
 
+int insn_fd;
+
 void setup_perf() {
   // echo 1 > /proc/sys/kernel/perf_user_access
   // echo 1 > /proc/sys/kernel/perf_event_paranoid
+
   perf_event_attr cycle_attr = {
     .type = PERF_TYPE_HARDWARE,
     .config = PERF_COUNT_HW_CPU_CYCLES,
+    // config1:0 = 1 for 64-bit counter
+    // config1:1 = 1 enables user space access of
+    // https://docs.kernel.org/arch/arm64/perf.html
     .config1 = 0x3,
   };
 
   cycle_fd = syscall(SYS_perf_event_open, &cycle_attr, 0, -1, -1, 0);
   if (cycle_fd == -1) {
-    fprintf(stderr, "perf_event_open failed\n");
+    fprintf(stderr, "perf_event_open failed (cycle)\n");
     exit(1);
   }
 
   cycle_info = (perf_event_mmap_page*) mmap(NULL, sysconf(_SC_PAGE_SIZE), PROT_READ, MAP_SHARED, cycle_fd, 0);
 
   if (cycle_info == MAP_FAILED) {
-    fprintf(stderr, "mmap failed\n");
+    fprintf(stderr, "mmap failed (cycle)\n");
+    exit(1);
+  }
+
+  perf_event_attr insn_attr = {
+    .type = PERF_TYPE_HARDWARE,
+    .config = PERF_COUNT_HW_INSTRUCTIONS,
+  };
+
+  insn_fd = syscall(SYS_perf_event_open, &insn_attr, 0, -1, -1, 0);
+  if (insn_fd == -1) {
+    fprintf(stderr, "perf_event_open failed (insn)\n");
     exit(1);
   }
 }
@@ -87,6 +118,12 @@ uint64_t get_time() {
   uint64_t t;
   __asm__ volatile("mrs %0, PMCCNTR_EL0" : "=r" (t));
   return t;
+}
+
+uint64_t get_insn_cnt() {
+  uint64_t res;
+  read(insn_fd, &res, sizeof(res));
+  return res;
 }
 
 int main() {
